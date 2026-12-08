@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.20)
 
 project(rclpy)
 
@@ -13,15 +13,6 @@ if(NOT CMAKE_C_STANDARD)
 endif()
 if(CMAKE_COMPILER_IS_GNUCC OR CMAKE_C_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra)
-endif()
-
-# Figure out Python3 debug/release before anything else can find_package it
-if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Debug")
-  find_package(python_cmake_module REQUIRED)
-  find_package(PythonExtra REQUIRED)
-
-  # Force FindPython3 to use the debug interpreter where ROS 2 expects it
-  set(Python3_EXECUTABLE "${PYTHON_EXECUTABLE_DEBUG}")
 endif()
 
 find_package(ament_cmake REQUIRED)
@@ -39,10 +30,24 @@ find_package(rmw REQUIRED)
 find_package(rmw_implementation_cmake REQUIRED)
 find_package(rosidl_runtime_c REQUIRED)
 
+# By default, without the settings below, find_package(Python3) will attempt
+# to find the newest python version it can, and additionally will find the
+# most specific version.  For instance, on a system that has
+# /usr/bin/python3.10, /usr/bin/python3.11, and /usr/bin/python3, it will find
+# /usr/bin/python3.11, even if /usr/bin/python3 points to /usr/bin/python3.10.
+# The behavior we want is to prefer the "system" installed version unless the
+# user specifically tells us otherwise through the Python3_EXECUTABLE hint.
+# Setting CMP0094 to NEW means that the search will stop after the first
+# python version is found.  Setting Python3_FIND_UNVERSIONED_NAMES means that
+# the search will prefer /usr/bin/python3 over /usr/bin/python3.11.  And that
+# latter functionality is only available in CMake 3.20 or later, so we need
+# at least that version.
+cmake_policy(SET CMP0094 NEW)
+set(Python3_FIND_UNVERSIONED_NAMES FIRST)
+
 # Find python before pybind11
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
-find_package(pybind11_vendor REQUIRED)
 find_package(pybind11 REQUIRED)
 
 # enables using the Python extensions from the build space for testing
@@ -110,10 +115,15 @@ pybind11_add_module(_rclpy_pybind11
   src/rclpy/type_description_service.cpp
   src/rclpy/utils.cpp
   src/rclpy/wait_set.cpp
+  src/rclpy/wakeup_socket.cpp
 )
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
   target_link_libraries(_rclpy_pybind11 PRIVATE atomic)
+endif()
+
+if(WIN32)
+  target_link_libraries(_rclpy_pybind11 PRIVATE ws2_32)
 endif()
 
 target_include_directories(_rclpy_pybind11 PRIVATE
@@ -124,7 +134,7 @@ target_link_libraries(_rclpy_pybind11 PRIVATE
   lifecycle_msgs::lifecycle_msgs__rosidl_typesupport_c
   rcl::rcl
   rcl_action::rcl_action
-  ${rcl_interfaces_TARGETS}
+  rcl_interfaces::rcl_interfaces
   rcl_lifecycle::rcl_lifecycle
   rcl_logging_interface::rcl_logging_interface
   rcpputils::rcpputils
@@ -144,6 +154,14 @@ if(BUILD_TESTING)
   # Give cppcheck hints about macro definitions coming from outside this package
   get_target_property(ament_cmake_cppcheck_ADDITIONAL_INCLUDE_DIRS rcutils::rcutils INTERFACE_INCLUDE_DIRECTORIES)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE "ament_cmake_cppcheck")
+
+  if(Python3_VERSION VERSION_LESS 3.12)
+    file(GLOB AMENT_LINT_AUTO_FILE_EXCLUDE
+      "${CMAKE_CURRENT_SOURCE_DIR}/rclpy/experimental/async_*.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/test/test_async_*.py"
+    )
+  endif()
+
   ament_lint_auto_find_test_dependencies()
 
   find_package(ament_cmake_cppcheck REQUIRED)
@@ -212,6 +230,7 @@ if(BUILD_TESTING)
       test/test_timer.py
       test/test_topic_or_service_is_hidden.py
       test/test_topic_endpoint_info.py
+      test/test_type_description_service.py
       test/test_type_support.py
       test/test_type_hash.py
       test/test_utilities.py
@@ -221,7 +240,20 @@ if(BUILD_TESTING)
       test/test_validate_topic_name.py
       test/test_waitable.py
       test/test_wait_for_message.py
+      test/test_wakeup_socket.py
     )
+
+    if(Python3_VERSION VERSION_GREATER_EQUAL 3.12)
+      list(APPEND _rclpy_pytest_tests
+        test/test_async_node.py
+        test/test_async_publisher.py
+        test/test_async_subscription.py
+        test/test_async_service.py
+        test/test_async_client.py
+        test/test_async_timer.py
+        test/test_async_clock.py
+      )
+    endif()
 
     foreach(_test_path ${_rclpy_pytest_tests})
       get_filename_component(_test_name ${_test_path} NAME_WE)

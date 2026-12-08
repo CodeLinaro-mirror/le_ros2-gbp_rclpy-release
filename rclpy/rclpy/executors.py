@@ -16,10 +16,10 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 import inspect
 import os
 from threading import Condition
-from threading import Event
 from threading import Lock
 from threading import RLock
 import time
@@ -33,6 +33,7 @@ from typing import Dict
 from typing import Generator
 from typing import List
 from typing import Optional
+from typing import overload
 from typing import Set
 from typing import Tuple
 from typing import Type
@@ -51,44 +52,58 @@ from rclpy.guard_condition import GuardCondition
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.service import Service
 from rclpy.signals import SignalHandlerGuardCondition
+from rclpy.subscription import MessageInfo
 from rclpy.subscription import Subscription
 from rclpy.task import Future
 from rclpy.task import Task
 from rclpy.timer import Timer
+from rclpy.timer import TimerCallbackUnion
+from rclpy.timer import TimerInfo
+from rclpy.type_support import Msg
 from rclpy.utilities import get_default_context
 from rclpy.utilities import timeout_sec_to_nsec
 from rclpy.waitable import NumberOfEntities
 from rclpy.waitable import Waitable
 
+if TYPE_CHECKING:  # Avoid import cycle
+    from typing import TypeAlias
+
+    from rclpy.callback_groups import Entity
+    from rclpy.node import Node  # noqa: F401
+    EntityT = TypeVar('EntityT', bound=Entity)
+
+
 # For documentation purposes
 # TODO(jacobperron): Make all entities implement the 'Waitable' interface for better type checking
-WaitableEntityType = TypeVar('WaitableEntityType')
 
-# Avoid import cycle
-if TYPE_CHECKING:
-    from rclpy.node import Node  # noqa: F401
+T = TypeVar('T')
+
+YieldedCallback: 'TypeAlias' = Generator[Tuple[Task[None],
+                                               'Optional[Entity]',
+                                               'Optional[Node]'], None, None]
 
 
 class _WorkTracker:
     """Track the amount of work that is in progress."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         # Number of tasks that are being executed
         self._num_work_executing = 0
         self._work_condition = Condition()
 
-    def __enter__(self):
+    def __enter__(self) -> None:
         """Increment the amount of executing work by 1."""
         with self._work_condition:
             self._num_work_executing += 1
 
-    def __exit__(self, t, v, tb):
+    def __exit__(self, exc_type: Optional[Type[BaseException]],
+                 exc_val: Optional[BaseException], exctb: Optional[TracebackType]) -> None:
         """Decrement the amount of work executing by 1."""
         with self._work_condition:
             self._num_work_executing -= 1
             self._work_condition.notify_all()
 
-    def wait(self, timeout_sec: Optional[float] = None):
+    def wait(self, timeout_sec: Optional[float] = None) -> bool:
         """
         Wait until all work completes.
 
@@ -106,7 +121,15 @@ class _WorkTracker:
         return True
 
 
-async def await_or_execute(callback: Union[Callable, Coroutine], *args) -> Any:
+@overload
+async def await_or_execute(callback: Callable[..., Coroutine[Any, Any, T]], *args: Any) -> T: ...
+
+
+@overload
+async def await_or_execute(callback: Callable[..., T], *args: Any) -> T: ...
+
+
+async def await_or_execute(callback: Callable[..., Any], *args: Any) -> Any:
     """Await a callback if it is a coroutine, else execute it."""
     if inspect.iscoroutinefunction(callback):
         # Await a coroutine
@@ -143,22 +166,22 @@ class ConditionReachedException(Exception):
 class TimeoutObject:
     """Use timeout object to save timeout."""
 
-    def __init__(self, timeout: float):
+    def __init__(self, timeout: float) -> None:
         self._timeout = timeout
 
     @property
-    def timeout(self):
+    def timeout(self) -> float:
         return self._timeout
 
     @timeout.setter
-    def timeout(self, timeout):
+    def timeout(self, timeout: float) -> None:
         self._timeout = timeout
 
 
 @dataclass
 class TaskData:
     source_node: 'Optional[Node]' = None
-    source_entity: 'Optional[WaitableEntityType]' = None
+    source_entity: 'Optional[Entity]' = None
 
 
 class Executor(ContextManager['Executor']):
@@ -188,15 +211,18 @@ class Executor(ContextManager['Executor']):
     def __init__(self, *, context: Optional[Context] = None) -> None:
         super().__init__()
         self._context = get_default_context() if context is None else context
+        # A single stable wake-on-done callback, registered at most once per future (see
+        # _add_wake_on_done), so repeated spins on the same future never accumulate callbacks.
+        self._wake_on_done_cb: Callable[[Future[Any]], None] = lambda future: self.wake()
         self._nodes: Set[Node] = set()
         self._nodes_lock = RLock()
         # all tasks that are not complete or canceled
-        self._pending_tasks: Dict[Task, TaskData] = {}
+        self._pending_tasks: Dict[Task[Any], TaskData] = {}
         # tasks that are ready to execute
-        self._ready_tasks: Deque[Task] = deque()
+        self._ready_tasks: Deque[Task[Any]] = deque()
         self._tasks_lock = Lock()
         # This is triggered when wait_for_ready_callbacks should rebuild the wait list
-        self._guard = GuardCondition(
+        self._guard: Optional[GuardCondition] = GuardCondition(
             callback=None, callback_group=None, context=self._context)
         # True if shutdown has been called
         self._is_shutdown = False
@@ -204,22 +230,18 @@ class Executor(ContextManager['Executor']):
         # Protect against shutdown() being called in parallel in two threads
         self._shutdown_lock = Lock()
         # State for wait_for_ready_callbacks to reuse generator
-        self._cb_iter = None
-        self._last_args = None
-        self._last_kwargs = None
+        self._cb_iter: Optional[YieldedCallback] = None
+        self._last_args: Optional[tuple[object, ...]] = None
+        self._last_kwargs: Optional[Dict[str, object]] = None
         # Executor cannot use ROS clock because that requires a node
         self._clock = Clock(clock_type=ClockType.STEADY_TIME)
-        self._sigint_gc = SignalHandlerGuardCondition(context)
+        self._sigint_gc: Optional[SignalHandlerGuardCondition] = \
+            SignalHandlerGuardCondition(context)
         self._context.on_shutdown(self.wake)
         # True when the executor is spinning
         self._is_spinning = False
         # Protects access to _is_spinning
         self._is_spinning_lock = Lock()
-        # Set whenever no spin operation is active, cleared while one is.
-        # MultiThreadedExecutor.shutdown() waits on this so the worker pool
-        # is not closed while a spin could still submit a selected handler.
-        self._spin_done = Event()
-        self._spin_done.set()
 
     def _enter_spin(self) -> None:
         """Mark the executor as spinning and prevent concurrent spins."""
@@ -227,13 +249,11 @@ class Executor(ContextManager['Executor']):
             if self._is_spinning:
                 raise RuntimeError('Executor is already spinning')
             self._is_spinning = True
-            self._spin_done.clear()
 
     def _exit_spin(self) -> None:
-        """Clear the spinning flag and notify shutdown waiters."""
+        """Clear the spinning flag."""
         with self._is_spinning_lock:
             self._is_spinning = False
-            self._spin_done.set()
 
     @property
     def is_spinning(self) -> bool:
@@ -246,21 +266,34 @@ class Executor(ContextManager['Executor']):
         """Get the context associated with the executor."""
         return self._context
 
-    def create_task(self, callback: Union[Callable, Coroutine], *args, **kwargs) -> Task:
+    @overload
+    def create_task(self, callback: Callable[..., Coroutine[Any, Any, T]],
+                    *args: Any, **kwargs: Any
+                    ) -> Task[T]: ...
+
+    @overload
+    def create_task(self, callback: Callable[..., T], *args: Any, **kwargs: Any
+                    ) -> Task[T]: ...
+
+    def create_task(self, callback: Callable[..., Any], *args: Any, **kwargs: Any
+                    ) -> Task[Any]:
         """
         Add a callback or coroutine to be executed during :meth:`spin` and return a Future.
 
         Arguments to this function are passed to the callback.
 
+        .. warning:: Created task is queued in the executor in FIFO order,
+           but users should not rely on the task execution order.
+
         :param callback: A callback to be run in the executor.
         """
-        task = Task(callback, args, kwargs, executor=self)
+        task: Task[Any] = Task(callback, args, kwargs, executor=self)
         with self._tasks_lock:
             self._pending_tasks[task] = TaskData()
         self._call_task_in_next_spin(task)
         return task
 
-    def _call_task_in_next_spin(self, task: Task) -> None:
+    def _call_task_in_next_spin(self, task: Task[Any]) -> None:
         """
         Add a task to the executor to be executed in the next spin.
 
@@ -271,7 +304,7 @@ class Executor(ContextManager['Executor']):
             if self._guard:
                 self._guard.trigger()
 
-    def create_future(self) -> Future:
+    def create_future(self) -> Future[Any]:
         """Create a Future object attached to the Executor."""
         return Future(executor=self)
 
@@ -288,7 +321,8 @@ class Executor(ContextManager['Executor']):
             if not self._is_shutdown:
                 self._is_shutdown = True
                 # Tell executor it's been shut down
-                self._guard.trigger()
+                if self._guard:
+                    self._guard.trigger()
         if not self._is_shutdown:
             if not self._work_tracker.wait(timeout_sec):
                 return False
@@ -309,7 +343,7 @@ class Executor(ContextManager['Executor']):
         self._last_kwargs = None
         return True
 
-    def __del__(self):
+    def __del__(self) -> None:
         if self._sigint_gc is not None:
             self._sigint_gc.destroy()
 
@@ -325,7 +359,8 @@ class Executor(ContextManager['Executor']):
                 self._nodes.add(node)
                 node.executor = self
                 # Rebuild the wait set so it includes this new node
-                self._guard.trigger()
+                if self._guard:
+                    self._guard.trigger()
                 return True
             return False
 
@@ -342,7 +377,8 @@ class Executor(ContextManager['Executor']):
                 pass
             else:
                 # Rebuild the wait set so it doesn't include this node
-                self._guard.trigger()
+                if self._guard:
+                    self._guard.trigger()
 
     def wake(self) -> None:
         """
@@ -368,16 +404,20 @@ class Executor(ContextManager['Executor']):
         finally:
             self._exit_spin()
 
+    def _add_wake_on_done(self, future: Future[Any]) -> None:
+        """Register the wake-on-done callback at most once per future."""
+        future.add_done_callback(self._wake_on_done_cb, unique=True)
+
     def spin_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[float] = None
     ) -> None:
         """Execute callbacks until a given future is done or a timeout occurs."""
         # Mark executor as spinning to prevent concurrent spins
         self._enter_spin()
         # Make sure the future wakes this executor when it is done
-        future.add_done_callback(lambda x: self.wake())
+        self._add_wake_on_done(future)
         try:
             if timeout_sec is None or timeout_sec < 0:
                 while (
@@ -388,7 +428,13 @@ class Executor(ContextManager['Executor']):
                 ):
                     self._spin_once_until_future_complete(future, timeout_sec)
             else:
-                start = time.monotonic()
+                # Use perf_counter() rather than monotonic(): on Windows with
+                # CPython < 3.13, monotonic() is based on GetTickCount64() with
+                # ~15.6ms resolution, which can quantize the start time such
+                # that this loop exits up to one tick earlier than timeout_sec
+                # in real time. perf_counter() is monotonic on all supported
+                # platforms and has sub-microsecond resolution.
+                start = time.perf_counter()
                 end = start + timeout_sec
                 timeout_left = TimeoutObject(timeout_sec)
 
@@ -399,7 +445,7 @@ class Executor(ContextManager['Executor']):
                     and not self._is_shutdown
                 ):
                     self._spin_once_until_future_complete(future, timeout_left)
-                    now = time.monotonic()
+                    now = time.perf_counter()
 
                     if now >= end:
                         self._exit_spin()
@@ -408,6 +454,18 @@ class Executor(ContextManager['Executor']):
                     timeout_left.timeout = end - now
         finally:
             self._exit_spin()
+
+        # If the future completed with an exception, re-raise it. The
+        # SingleThreadedExecutor re-raises synchronously inside _spin_once_impl
+        # so we never reach this code in that case. The MultiThreadedExecutor
+        # runs handlers on worker threads; the outer loop above can observe
+        # future.done() == True and exit before the next _spin_once_impl
+        # iteration would have called future.result(). Surfacing the
+        # exception here keeps the contract uniform across executor types.
+        if future.done():
+            exc = future.exception()
+            if exc is not None:
+                raise exc
 
     def spin_once(self, timeout_sec: Optional[float] = None) -> None:
         """
@@ -431,7 +489,7 @@ class Executor(ContextManager['Executor']):
 
     def spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         """
@@ -448,31 +506,60 @@ class Executor(ContextManager['Executor']):
 
     def _spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         raise NotImplementedError()
 
-    def _take_timer(self, tmr):
+    def _take_timer(self, tmr: Timer) -> Optional[Callable[[], Coroutine[None, None, None]]]:
         try:
             with tmr.handle:
-                tmr.handle.call_timer()
+                info = tmr.handle.call_timer_with_info()
+                timer_info = TimerInfo(
+                    expected_call_time=info['expected_call_time'],
+                    actual_call_time=info['actual_call_time'],
+                    clock_type=tmr.clock.clock_type)
 
-                async def _execute():
-                    await await_or_execute(tmr.callback)
-                return _execute
+                def check_argument_type(callback_func: TimerCallbackUnion,
+                                        target_type: Type[TimerInfo]) -> Optional[str]:
+                    sig = inspect.signature(callback_func)
+                    for param in sig.parameters.values():
+                        if param.annotation == target_type:
+                            # return 1st one immediately
+                            return param.name
+                    # We could not find the target type in the signature
+                    return None
+
+                # User might change the Timer.callback function signature at runtime,
+                # so it needs to check the signature every time.
+                if tmr.callback:
+                    arg_name = check_argument_type(tmr.callback, target_type=TimerInfo)
+                if arg_name is not None:
+                    prefilled_arg = {arg_name: timer_info}
+
+                    async def _execute() -> None:
+                        if tmr.callback:
+                            await await_or_execute(partial(tmr.callback, **prefilled_arg))
+                    return _execute
+                else:
+                    async def _execute() -> None:
+                        if tmr.callback:
+                            await await_or_execute(tmr.callback)
+                    return _execute
         except InvalidHandle:
             # Timer is a Destroyable, which means that on __enter__ it can throw an
             # InvalidHandle exception if the entity has already been destroyed.  Handle that here
             # by just returning an empty argument, which means we will skip doing any real work.
             pass
         except TimerCancelledError:
-            # If this exception occurs when calling call_timer(), we will skip doing any real work.
+            # If TimerCancelledError exception occurs when calling call_timer_with_info(), we will
+            # skip doing any real work.
             pass
 
         return None
 
-    def _take_subscription(self, sub):
+    def _take_subscription(self, sub: Subscription[Any]
+                           ) -> Optional[Callable[[], Coroutine[None, None, None]]]:
         try:
             with sub.handle:
                 msg_info = sub.handle.take_message(sub.msg_type, sub.raw)
@@ -480,11 +567,12 @@ class Executor(ContextManager['Executor']):
                     return None
 
                 if sub._callback_type is Subscription.CallbackType.MessageOnly:
-                    msg_tuple = (msg_info[0], )
+                    msg_tuple: Union[tuple[Msg | bytes],
+                                     tuple[Msg | bytes, MessageInfo]] = (msg_info[0], )
                 else:
                     msg_tuple = msg_info
 
-                async def _execute():
+                async def _execute() -> None:
                     await await_or_execute(sub.callback, *msg_tuple)
 
                 return _execute
@@ -497,12 +585,13 @@ class Executor(ContextManager['Executor']):
 
         return None
 
-    def _take_client(self, client):
+    def _take_client(self, client: Client[Any, Any]
+                     ) -> Optional[Callable[[], Coroutine[None, None, None]]]:
         try:
             with client.handle:
                 header_and_response = client.handle.take_response(client.srv_type.Response)
 
-            async def _execute():
+            async def _execute() -> None:
                 header, response = header_and_response
                 if header is None:
                     return
@@ -526,12 +615,13 @@ class Executor(ContextManager['Executor']):
 
         return None
 
-    def _take_service(self, srv):
+    def _take_service(self, srv: Service[Any, Any]
+                      ) -> Optional[Callable[[], Coroutine[None, None, None]]]:
         try:
             with srv.handle:
                 request_and_header = srv.handle.service_take_request(srv.srv_type.Request)
 
-            async def _execute():
+            async def _execute() -> None:
                 (request, header) = request_and_header
                 if header is None:
                     return
@@ -548,17 +638,19 @@ class Executor(ContextManager['Executor']):
 
         return None
 
-    def _take_guard_condition(self, gc):
+    def _take_guard_condition(self, gc: GuardCondition
+                              ) -> Callable[[], Coroutine[None, None, None]]:
         gc._executor_triggered = False
 
-        async def _execute():
-            await await_or_execute(gc.callback)
+        async def _execute() -> None:
+            if gc.callback:
+                await await_or_execute(gc.callback)
         return _execute
 
-    def _take_waitable(self, waitable):
+    def _take_waitable(self, waitable: Waitable[Any]) -> Callable[[], Coroutine[None, None, None]]:
         data = waitable.take_data()
 
-        async def _execute():
+        async def _execute() -> None:
             for future in waitable._futures:
                 future._set_executor(self)
             await waitable.execute(data)
@@ -566,10 +658,11 @@ class Executor(ContextManager['Executor']):
 
     def _make_handler(
         self,
-        entity: WaitableEntityType,
+        entity: 'EntityT',
         node: 'Node',
-        take_from_wait_list: Callable,
-    ) -> Task:
+        take_from_wait_list: Callable[['EntityT'],
+                                      Optional[Callable[[], Coroutine[None, None, None]]]],
+    ) -> Task[None]:
         """
         Make a handler that performs work on an entity.
 
@@ -580,8 +673,10 @@ class Executor(ContextManager['Executor']):
         # Mark this so it doesn't get added back to the wait list
         entity._executor_event = True
 
-        async def handler(entity, gc, is_shutdown, work_tracker):
-            if is_shutdown or not entity.callback_group.beginning_execution(entity):
+        async def handler(entity: 'EntityT', gc: GuardCondition, is_shutdown: bool,
+                          work_tracker: _WorkTracker) -> None:
+            if is_shutdown or entity.callback_group is not None and \
+                    not entity.callback_group.beginning_execution(entity):
                 # Didn't get the callback, or the executor has been ordered to stop
                 entity._executor_event = False
                 gc.trigger()
@@ -599,7 +694,8 @@ class Executor(ContextManager['Executor']):
                     if call_coroutine is not None:
                         await call_coroutine()
                 finally:
-                    entity.callback_group.ending_execution(entity)
+                    if entity.callback_group:
+                        entity.callback_group.ending_execution(entity)
                     # Signal that work has been done so the next callback in a mutually exclusive
                     # callback group can get executed
 
@@ -609,7 +705,7 @@ class Executor(ContextManager['Executor']):
                         gc.trigger()
                     except InvalidHandle:
                         pass
-        task = Task(
+        task: Task[None] = Task(
             handler, (entity, self._guard, self._is_shutdown, self._work_tracker),
             executor=self)
         with self._tasks_lock:
@@ -619,21 +715,22 @@ class Executor(ContextManager['Executor']):
             )
         return task
 
-    def can_execute(self, entity: WaitableEntityType) -> bool:
+    def can_execute(self, entity: 'Entity') -> bool:
         """
         Determine if a callback for an entity can be executed.
 
         :param entity: Subscription, Timer, Guard condition, etc
         :returns: ``True`` if the entity callback can be executed, ``False`` otherwise.
         """
-        return not entity._executor_event and entity.callback_group.can_execute(entity)
+        return not entity._executor_event and entity.callback_group is not None \
+            and entity.callback_group.can_execute(entity)
 
     def _wait_for_ready_callbacks(
         self,
         timeout_sec: Optional[Union[float, TimeoutObject]] = None,
         nodes: Optional[List['Node']] = None,
         condition: Callable[[], bool] = lambda: False,
-    ) -> Generator[Tuple[Task, WaitableEntityType, 'Node'], None, None]:
+    ) -> YieldedCallback:
         """
         Yield callbacks that are ready to be executed.
 
@@ -650,13 +747,15 @@ class Executor(ContextManager['Executor']):
         timeout_nsec = timeout_sec_to_nsec(
             timeout_sec.timeout if isinstance(timeout_sec, TimeoutObject) else timeout_sec)
         if timeout_nsec > 0:
-            timeout_timer = Timer(None, None, timeout_nsec, self._clock, context=self._context)
+            timeout_timer = Timer(
+                None, timeout_nsec, self._clock, context=self._context
+            )
 
         yielded_work = False
         while not yielded_work and not self._is_shutdown and not condition():
             # Refresh "all" nodes in case executor was woken by a node being added or removed
             nodes_to_use = nodes
-            if nodes is None:
+            if nodes_to_use is None:
                 nodes_to_use = self.get_nodes()
 
             # Yield tasks in-progress before waiting for new work
@@ -669,6 +768,10 @@ class Executor(ContextManager['Executor']):
                 ready_tasks_count = len(self._ready_tasks)
             for _ in range(ready_tasks_count):
                 task = self._ready_tasks.popleft()
+                # Skip tasks that were cancelled or set done while awaiting a
+                # future and got rescheduled when the future completed
+                if task.cancelled() or task.done():
+                    continue
                 task_data = self._pending_tasks[task]
                 node = task_data.source_node
                 if node is None or node in nodes_to_use:
@@ -680,12 +783,12 @@ class Executor(ContextManager['Executor']):
                     with self._tasks_lock:
                         self._ready_tasks.append(task)
             # Gather entities that can be waited on
-            subscriptions: List[Subscription] = []
+            subscriptions: List[Subscription[Any, ]] = []
             guards: List[GuardCondition] = []
             timers: List[Timer] = []
-            clients: List[Client] = []
-            services: List[Service] = []
-            waitables: List[Waitable] = []
+            clients: List[Client[Any, Any]] = []
+            services: List[Service[Any, Any]] = []
+            waitables: List[Waitable[Any]] = []
             for node in nodes_to_use:
                 subscriptions.extend(filter(self.can_execute, node.subscriptions))
                 timers.extend(filter(self.can_execute, node.timers))
@@ -701,8 +804,10 @@ class Executor(ContextManager['Executor']):
             if timeout_timer is not None:
                 timers.append(timeout_timer)
 
-            guards.append(self._guard)
-            guards.append(self._sigint_gc)
+            if self._guard:
+                guards.append(self._guard)
+            if self._sigint_gc:
+                guards.append(self._sigint_gc)
 
             entity_count = NumberOfEntities(
                 len(subscriptions), len(guards), len(timers), len(clients), len(services))
@@ -759,6 +864,9 @@ class Executor(ContextManager['Executor']):
                     except InvalidHandle:
                         pass
                 waitables = valid_waitables
+
+                if self._context.handle is None:
+                    raise RuntimeError('Cannot enter context if context is None')
 
                 context_stack.enter_context(self._context.handle)
 
@@ -820,7 +928,7 @@ class Executor(ContextManager['Executor']):
                     if tmr.handle.pointer in timers_ready:
                         # Check timer is ready to workaround rcl issue with cancelled timers
                         if tmr.handle.is_timer_ready():
-                            if tmr.callback_group.can_execute(tmr):
+                            if tmr.callback_group and tmr.callback_group.can_execute(tmr):
                                 handler = self._make_handler(tmr, node, self._take_timer)
                                 yielded_work = True
                                 yield handler, tmr, node
@@ -834,7 +942,7 @@ class Executor(ContextManager['Executor']):
 
                 for gc in node.guards:
                     if gc._executor_triggered:
-                        if gc.callback_group.can_execute(gc):
+                        if gc.callback_group and gc.callback_group.can_execute(gc):
                             handler = self._make_handler(gc, node, self._take_guard_condition)
                             yielded_work = True
                             yield handler, gc, node
@@ -864,7 +972,9 @@ class Executor(ContextManager['Executor']):
         if condition():
             raise ConditionReachedException()
 
-    def wait_for_ready_callbacks(self, *args, **kwargs) -> Tuple[Task, WaitableEntityType, 'Node']:
+    def wait_for_ready_callbacks(self, *args: Any, **kwargs: Any) -> Tuple[Task[None],
+                                                                           'Optional[Entity]',
+                                                                           'Optional[Node]']:
         """
         Return callbacks that are ready to be executed.
 
@@ -922,8 +1032,9 @@ class SingleThreadedExecutor(Executor):
             pass
         else:
             handler()
-            if handler.exception() is not None:
-                raise handler.exception()
+            exception = handler.exception()
+            if exception is not None:
+                raise exception
 
             handler.result()  # raise any exceptions
 
@@ -937,19 +1048,19 @@ class SingleThreadedExecutor(Executor):
 
     def _spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         self._spin_once_impl(timeout_sec, future.done)
 
     def spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         # Mark executor as spinning to prevent concurrent spins
         self._enter_spin()
-        future.add_done_callback(lambda x: self.wake())
+        self._add_wake_on_done(future)
         try:
             self._spin_once_until_future_complete(future, timeout_sec)
         finally:
@@ -987,8 +1098,9 @@ class MultiThreadedExecutor(Executor):
             warnings.warn(
                 'MultiThreadedExecutor is used with a single thread.\n'
                 'Use the SingleThreadedExecutor instead.')
-        self._futures = []
+        self._futures: List[Future[Any]] = []
         self._executor = ThreadPoolExecutor(num_threads)
+        self._futures_lock = Lock()
 
     def _spin_once_impl(
         self,
@@ -1009,12 +1121,11 @@ class MultiThreadedExecutor(Executor):
         else:
             self._executor.submit(handler)
             self._futures.append(handler)
-            # make a copy of the list that we iterate over while modifying it
-            # (https://stackoverflow.com/q/1207406/3753684)
-            for future in self._futures[:]:
-                if future.done():
-                    self._futures.remove(future)
-                    future.result()  # raise any exceptions
+            with self._futures_lock:
+                for future in self._futures:
+                    if future.done():
+                        self._futures.remove(future)
+                        future.result()  # raise any exceptions
 
             # Yield GIL so executor threads have a chance to run.
             os.sched_yield() if hasattr(os, 'sched_yield') else time.sleep(0)
@@ -1029,19 +1140,19 @@ class MultiThreadedExecutor(Executor):
 
     def _spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         self._spin_once_impl(timeout_sec, future.done)
 
     def spin_once_until_future_complete(
         self,
-        future: Future,
+        future: Future[Any],
         timeout_sec: Optional[Union[float, TimeoutObject]] = None
     ) -> None:
         # Mark executor as spinning to prevent concurrent spins
         self._enter_spin()
-        future.add_done_callback(lambda x: self.wake())
+        self._add_wake_on_done(future)
         try:
             self._spin_once_until_future_complete(future, timeout_sec)
         finally:
@@ -1063,21 +1174,6 @@ class MultiThreadedExecutor(Executor):
         :return: ``True`` if all outstanding callbacks finished executing, or ``False`` if the
             timeout expires before all outstanding work is done.
         """
-        start = time.monotonic()
         success: bool = super().shutdown(timeout_sec)
-        if not success:
-            # Base shutdown timed out; keep the pool so a later retry can
-            # finish cleanup rather than closing it from under a live spin.
-            return False
-        # Wait until the active spin (if any) has exited before closing the
-        # pool, so it cannot submit an already-selected handler after the
-        # pool is gone. Bound the wait by the time the timeout leaves.
-        if timeout_sec is None or timeout_sec < 0:
-            remaining: Optional[float] = None
-        else:
-            remaining = max(0.0, timeout_sec - (time.monotonic() - start))
-        if not self._spin_done.wait(remaining):
-            # A spin may still submit; keep the pool open and report timeout.
-            return False
         self._executor.shutdown(wait=wait_for_threads)
-        return True
+        return success

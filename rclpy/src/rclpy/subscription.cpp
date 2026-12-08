@@ -26,6 +26,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <rcpputils/scope_exit.hpp>
@@ -35,11 +36,15 @@
 #include "serialization.hpp"
 #include "subscription.hpp"
 #include "utils.hpp"
+#include "wakeup_socket.hpp"
+#include "events_executor/rcl_support.hpp"
 
 using pybind11::literals::operator""_a;
 
 namespace rclpy
 {
+using events_executor::RclEventCallbackTrampoline;
+
 namespace
 {
 std::vector<const char *>
@@ -58,7 +63,8 @@ get_c_vector_string(const std::vector<std::string> & strings_in)
 
 Subscription::Subscription(
   Node & node, py::object pymsg_type, std::string topic,
-  py::object pyqos_profile, py::object content_filter_options)
+  py::object pyqos_profile, py::object content_filter_options,
+  py::object acceptable_buffer_backends)
 : node_(node)
 {
   auto msg_type = static_cast<rosidl_message_type_support_t *>(
@@ -71,6 +77,16 @@ Subscription::Subscription(
 
   if (!pyqos_profile.is_none()) {
     subscription_ops.qos = pyqos_profile.cast<rmw_qos_profile_t>();
+  }
+
+  if (!acceptable_buffer_backends.is_none()) {
+    std::string acceptable_backends_str = acceptable_buffer_backends.cast<std::string>();
+    rcl_ret_t ret = rcl_subscription_options_set_acceptable_buffer_backends(
+      acceptable_backends_str.c_str(),
+      &subscription_ops);
+    if (RCL_RET_OK != ret) {
+      throw rclpy::RCLError("Failed to set acceptable_buffer_backends");
+    }
   }
 
   rcl_subscription_ = std::shared_ptr<rcl_subscription_t>(
@@ -120,12 +136,16 @@ Subscription::Subscription(
       error_text += "'";
       throw py::value_error(error_text);
     }
-    throw RCLError("Failed to create subscription");
+    throw rclpy::RCLError("Failed to create subscription");
   }
 }
 
 void Subscription::destroy()
 {
+  try {
+    clear_on_new_message_callback();
+  } catch (const rclpy::RCLError &) {
+  }
   rcl_subscription_.reset();
   node_.destroy();
 }
@@ -178,12 +198,25 @@ Subscription::take_message(py::object pymsg_type, bool raw)
   if (message_info.reception_sequence_number != RMW_MESSAGE_INFO_SEQUENCE_NUMBER_UNSUPPORTED) {
     rec_seq_number = py::int_(message_info.reception_sequence_number);
   }
+
+  // Convert publisher_gid to Python dict with implementation_identifier and data
+  py::object publisher_gid = py::none();
+  if (message_info.publisher_gid.implementation_identifier != nullptr) {
+    publisher_gid = py::dict(
+      "implementation_identifier"_a = py::str(message_info.publisher_gid.implementation_identifier),
+      "data"_a = py::bytes(
+        reinterpret_cast<const char *>(message_info.publisher_gid.data),
+        RMW_GID_STORAGE_SIZE)
+    );
+  }
+
   return py::make_tuple(
     pytaken_msg, py::dict(
       "source_timestamp"_a = message_info.source_timestamp,
       "received_timestamp"_a = message_info.received_timestamp,
       "publication_sequence_number"_a = pub_seq_number,
-      "reception_sequence_number"_a = rec_seq_number));
+      "reception_sequence_number"_a = rec_seq_number,
+      "publisher_gid"_a = publisher_gid));
 }
 
 const char *
@@ -218,6 +251,53 @@ Subscription::get_publisher_count() const
   }
 
   return count;
+}
+
+void
+Subscription::set_callback(
+  rcl_event_callback_t callback,
+  const void * user_data)
+{
+  rcl_ret_t ret = rcl_subscription_set_on_new_message_callback(
+    rcl_subscription_.get(),
+    callback,
+    user_data);
+
+  if (RCL_RET_OK != ret) {
+    throw RCLError(std::string("Failed to set the on new message callback for subscription: ") +
+      rcl_get_error_string().str);
+  }
+}
+
+void
+Subscription::set_on_new_message_callback(std::function<void(size_t)> callback)
+{
+  clear_on_new_message_callback();
+  on_new_message_callback_ = std::move(callback);
+  set_callback(
+    RclEventCallbackTrampoline,
+    static_cast<const void *>(&on_new_message_callback_));
+}
+
+void
+Subscription::clear_on_new_message_callback()
+{
+  if (on_new_message_callback_) {
+    set_callback(nullptr, nullptr);
+    on_new_message_callback_ = nullptr;
+  }
+}
+
+void
+Subscription::set_on_new_message_wakeup(std::uintptr_t handle)
+{
+  set_on_new_message_callback([handle](size_t /*number_of_events*/) {send_wakeup_byte(handle);});
+}
+
+bool
+Subscription::is_cft_supported() const
+{
+  return rcl_subscription_is_cft_supported(rcl_subscription_.get());
 }
 
 bool
@@ -306,12 +386,13 @@ void
 define_subscription(py::object module)
 {
   py::class_<Subscription, Destroyable, std::shared_ptr<Subscription>>(module, "Subscription")
-  .def(py::init<Node &, py::object, std::string, py::object, py::object>(),
+  .def(py::init<Node &, py::object, std::string, py::object, py::object, py::object>(),
     py::arg("node"),
     py::arg("msg_type"),
     py::arg("topic"),
     py::arg("qos_profile"),
-    py::arg("content_filter_options") = py::none())
+    py::arg("content_filter_options") = py::none(),
+    py::arg("acceptable_buffer_backends") = py::none())
   .def_property_readonly(
     "pointer", [](const Subscription & subscription) {
       return reinterpret_cast<size_t>(subscription.rcl_ptr());
@@ -329,6 +410,12 @@ define_subscription(py::object module)
   .def(
     "get_publisher_count", &Subscription::get_publisher_count,
     "Count the publishers from a subscription.")
+  .def(
+    "set_on_new_message_wakeup", &Subscription::set_on_new_message_wakeup,
+    py::arg("handle"))
+  .def("clear_on_new_message_callback", &Subscription::clear_on_new_message_callback)
+  .def("is_cft_supported", &Subscription::is_cft_supported,
+    "Check if subscription instance supports content filtering.")
   .def("is_cft_enabled", &Subscription::is_cft_enabled,
     "Check if content filtering is enabled for this subscription.")
   .def(

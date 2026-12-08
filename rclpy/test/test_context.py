@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 from rclpy.context import Context
+from rclpy.exceptions import InvalidHandle
+from rclpy.node import Node
 
 
-def test_on_shutdown_method():
+def test_on_shutdown_method() -> None:
     context = Context()
     context.init()
     assert context.ok()
@@ -24,7 +27,7 @@ def test_on_shutdown_method():
 
     class SomeClass:
 
-        def on_shutdown(self):
+        def on_shutdown(self) -> None:
             nonlocal callback_called
             callback_called = True
 
@@ -37,14 +40,14 @@ def test_on_shutdown_method():
     assert callback_called
 
 
-def test_on_shutdown_function():
+def test_on_shutdown_function() -> None:
     context = Context()
     context.init()
     assert context.ok()
 
     callback_called = False
 
-    def on_shutdown():
+    def on_shutdown() -> None:
         nonlocal callback_called
         callback_called = True
 
@@ -56,10 +59,12 @@ def test_on_shutdown_function():
     assert callback_called
 
 
-def test_context_manager():
+def test_context_manager() -> None:
     context = Context()
 
     assert not context.ok(), 'the context should not be ok() before init() is called'
+
+    context.init()
 
     with context as the_context:
         # Make sure the correct instance is returned
@@ -71,3 +76,20 @@ def test_context_manager():
 
     # Make sure it does not raise (smoke test)
     context.try_shutdown()
+
+
+def test_shutdown_destroys_all_tracked_nodes() -> None:
+    context = Context()
+    context.init()
+
+    nodes = [Node(f'test_node_{i}', context=context) for i in range(4)]
+    assert all(node.context is context for node in nodes)
+
+    context.shutdown()
+
+    # Every node tracked by the context must be destroyed on shutdown
+    for node in nodes:
+        with pytest.raises(InvalidHandle):
+            # handle invalid because it was destroyed by Context.shutdown()
+            with node.handle:
+                pass
