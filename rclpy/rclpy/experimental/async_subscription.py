@@ -13,19 +13,12 @@
 # limitations under the License.
 
 import asyncio
-from collections.abc import AsyncGenerator
-from collections.abc import Coroutine
-from typing import Any, Callable, Optional, Type
-from typing import cast
+from typing import Awaitable, Callable, Optional, Type
 
 from rclpy.executors import await_or_execute
 from rclpy.experimental._wakeup_socket import WakeupSocket
-from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.qos import QoSProfile
 from rclpy.subscription import BaseSubscription, SubscriptionCallbackUnion
-from rclpy.subscription import MessageAndInfo
-from rclpy.subscription import SubscriptionCallback
-from rclpy.subscription import SubscriptionCallbackWithMessageInfo
 from rclpy.type_support import MsgT
 
 
@@ -40,12 +33,12 @@ class AsyncSubscription(BaseSubscription[MsgT]):
 
     def __init__(
         self,
-        subscription_impl: '_rclpy.Subscription[MsgT]',
+        subscription_impl: object,
         msg_type: Type[MsgT],
         topic: str,
         callback: SubscriptionCallbackUnion[MsgT],
         qos_profile: QoSProfile,
-        on_destroy: Callable[['AsyncSubscription[MsgT]'], None],
+        on_destroy: Callable[['AsyncSubscription'], None],
         raw: bool = False,
         concurrent: bool = False,
         tg: Optional[asyncio.TaskGroup] = None,
@@ -53,7 +46,7 @@ class AsyncSubscription(BaseSubscription[MsgT]):
         super().__init__(subscription_impl, msg_type, topic, callback, qos_profile, raw,
                          on_destroy=on_destroy)
         self._concurrent = concurrent
-        self._task: Optional[asyncio.Task[None]] = None
+        self._task: Optional[asyncio.Task] = None
         self._read_event = asyncio.Event()
         self._wakeup: Optional[WakeupSocket] = None
         if tg is not None:
@@ -68,7 +61,7 @@ class AsyncSubscription(BaseSubscription[MsgT]):
             self._wakeup = None
         super()._destroy()
 
-    async def _messages(self) -> AsyncGenerator[MessageAndInfo[MsgT], None]:
+    async def _messages(self):
         """Async generator yielding (msg, msg_info) from DDS."""
         self._wakeup = await WakeupSocket.create(self._read_event)
         self.handle.set_on_new_message_wakeup(self._wakeup.fileno())
@@ -81,14 +74,11 @@ class AsyncSubscription(BaseSubscription[MsgT]):
                 self._read_event.clear()
                 await self._read_event.wait()
 
-    def _make_callback(self, msg_and_info: MessageAndInfo[MsgT]) -> Coroutine[Any, Any, None]:
+    def _make_callback(self, msg_and_info: tuple) -> Awaitable[None]:
         """Create a callback coroutine from a (msg, msg_info) tuple."""
         if self._callback_type is BaseSubscription.CallbackType.MessageOnly:
-            callback_msg = cast(SubscriptionCallback[MsgT], self.callback)
-            return await_or_execute(callback_msg, msg_and_info[0])
-        else:
-            callback_msg_and_info = cast(SubscriptionCallbackWithMessageInfo[MsgT], self.callback)
-            return await_or_execute(callback_msg_and_info, *msg_and_info)
+            return await_or_execute(self.callback, msg_and_info[0])
+        return await_or_execute(self.callback, *msg_and_info)
 
     async def _run(self) -> None:
         """DDS bridge read loop for subscriptions."""

@@ -15,7 +15,7 @@
 from collections import defaultdict
 from collections.abc import Iterator
 from itertools import chain
-from threading import RLock
+from multiprocessing import Lock
 from typing import Callable, cast, Dict, List, Optional, Tuple
 
 
@@ -39,7 +39,7 @@ class ParameterCallbackHandle:
         self.parameter_name = parameter_name
         self.node_name = node_name
         self.callback = callback
-        self.mutex = RLock()
+        self.mutex = Lock()
 
 
 class ParameterEventCallbackHandle:
@@ -48,7 +48,7 @@ class ParameterEventCallbackHandle:
         callback: Callable[[ParameterEvent], None]
     ) -> None:
         self.callback = callback
-        self.mutex = RLock()
+        self.mutex = Lock()
 
 
 class ParameterEventHandler:
@@ -67,7 +67,7 @@ class ParameterEventHandler:
                 Tuple[str, str], List[ParameterCallbackHandle]
             ] = defaultdict(list)
             self.event_callbacks: List[ParameterEventCallbackHandle] = []
-            self.mutex = RLock()
+            self.mutex = Lock()
 
         def event_callback(self, event: ParameterEvent) -> None:
             """
@@ -81,30 +81,16 @@ class ParameterEventHandler:
             :param event: ParameterEvent message.
                 By design, originates from /parameter_events topic
             """
-            # The mutex is reentrant, so callbacks can add or remove callbacks.
-            # Iterate over copies of the containers, since they may change while
-            # the callbacks run: callbacks added during this event are called
-            # from the next event on, and callbacks removed by an earlier
-            # callback are skipped.
             with self.mutex:
-                parameter_callbacks = [
-                    (key, callbacks_list, list(callbacks_list))
-                    for key, callbacks_list in self.parameter_callbacks.items()]
-                event_callbacks = list(self.event_callbacks)
-
-                for (param_name, node_name), callbacks_list, callbacks in parameter_callbacks:
+                for (param_name, node_name), callbacks_list in self.parameter_callbacks.items():
                     if parameter := ParameterEventHandler.get_parameter_from_event(
                         event, parameter_name=param_name, node_name=node_name
                     ):
-                        for callback_handle in callbacks:
-                            if callback_handle not in callbacks_list:
-                                continue
+                        for callback_handle in callbacks_list:
                             with callback_handle.mutex:
                                 callback_handle.callback(parameter)
 
-                for event_callback in event_callbacks:
-                    if event_callback not in self.event_callbacks:
-                        continue
+                for event_callback in self.event_callbacks:
                     with event_callback.mutex:
                         event_callback.callback(event)
 

@@ -23,12 +23,13 @@ from typing import Optional
 from typing import Type
 from typing import TYPE_CHECKING
 from typing import Union
+import warnings
 import weakref
 
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 
 if TYPE_CHECKING:
-    from rclpy.node import BaseNode
+    from rclpy.node import Node
 
 g_logging_configure_lock = threading.Lock()
 g_logging_ref_count: int = 0
@@ -43,9 +44,7 @@ class Context(ContextManager['Context']):
 
     :Example:
         >>> from rclpy.context import Context
-        >>> context = Context()
-        >>> context.init()
-        >>> with context:
+        >>> with Context() as context:
         >>>     context.ok()
         True
 
@@ -56,7 +55,7 @@ class Context(ContextManager['Context']):
         self._callbacks: List[Union['weakref.WeakMethod[MethodType]', Callable[[], None]]] = []
         self._logging_initialized = False
         self.__context: Optional[_rclpy.Context] = None
-        self.__node_weak_ref_list: List[weakref.ReferenceType['BaseNode']] = []
+        self.__node_weak_ref_list: List[weakref.ReferenceType['Node']] = []
 
     @property
     def handle(self) -> Optional[_rclpy.Context]:
@@ -103,23 +102,23 @@ class Context(ContextManager['Context']):
                         _rclpy.rclpy_logging_configure(self.__context)
                 self._logging_initialized = True
 
-    def track_node(self, node: 'BaseNode') -> None:
+    def track_node(self, node: 'Node') -> None:
         """
-        Track a BaseNode associated with this Context.
+        Track a Node associated with this Context.
 
-        When the Context is destroyed, it will destroy every BaseNode it tracks.
+        When the Context is destroyed, it will destroy every Node it tracks.
 
         :param node: The node to take a weak reference to.
         """
         with self._lock:
             self.__node_weak_ref_list.append(weakref.ref(node))
 
-    def untrack_node(self, node: 'BaseNode') -> None:
+    def untrack_node(self, node: 'Node') -> None:
         """
-        Stop tracking a BaseNode associated with this Context.
+        Stop tracking a Node associated with this Context.
 
-        If a BaseNode is destroyed before the context, we no longer need to track it for
-        destruction of the Context, so remove it here.
+        If a Node is destroyed before the context, we no longer need to track it for destruction of
+        the Context, so remove it here.
         """
         with self._lock:
             for index, weak_node in enumerate(self.__node_weak_ref_list):
@@ -160,10 +159,6 @@ class Context(ContextManager['Context']):
 
         if self.__context:
             self.__context.shutdown()
-
-    def _after_cleanup(self) -> None:
-        # Must run without holding self._lock: the shutdown callbacks (e.g. shutting down the
-        # global executor) wait for spinning threads, and spinning calls ok(), which takes it.
         self._call_on_shutdown_callbacks()
         self._logging_fini()
 
@@ -171,21 +166,16 @@ class Context(ContextManager['Context']):
         """Shutdown this context."""
         if self.__context is None:
             raise RuntimeError('Context must be initialized before it can be shutdown')
-        with self.__context:
-            with self._lock:
-                self._cleanup()
-            self._after_cleanup()
+        with self.__context, self._lock:
+            self._cleanup()
 
     def try_shutdown(self) -> None:
         """Shutdown this context, if not already shutdown."""
         if self.__context is None:
             return
-        with self.__context:
-            with self._lock:
-                if not self.__context.ok():
-                    return
+        with self.__context, self._lock:
+            if self.__context.ok():
                 self._cleanup()
-            self._after_cleanup()
 
     def _remove_callback(self, weak_method: 'weakref.WeakMethod[MethodType]') -> None:
         self._callbacks.remove(weak_method)
@@ -235,8 +225,11 @@ class Context(ContextManager['Context']):
 
     def __enter__(self) -> 'Context':
         if self.__context is None:
-            raise RuntimeError(
-                'init() must be called on a Context before using it in a Python context manager')
+            # init() hasn't been called yet; for backwards compatibility, initialize and warn
+            warnings.warn('init() must be called on a Context before using it in a Python context '
+                          'manager. Calling init() with no arguments, this usage is deprecated')
+            self.init()
+
         return self
 
     def __exit__(

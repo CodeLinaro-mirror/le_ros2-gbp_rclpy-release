@@ -51,12 +51,12 @@ from rcl_interfaces.srv import ListParameters
 from rclpy.callback_groups import CallbackGroup
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.client import Client
+from rclpy.client import BaseClient, Client
 from rclpy.clock import BaseClock, Clock
 from rclpy.clock_type import ClockType
 from rclpy.constants import S_TO_NS
 from rclpy.context import Context
-from rclpy.endpoint_info import ActionEndpointInfo, ServiceEndpointInfo, TopicEndpointInfo
+from rclpy.endpoint_info import ServiceEndpointInfo, TopicEndpointInfo
 from rclpy.event_handler import PublisherEventCallbacks
 from rclpy.event_handler import SubscriptionEventCallbacks
 from rclpy.exceptions import InvalidHandle
@@ -94,7 +94,7 @@ from rclpy.subscription import Subscription
 from rclpy.subscription import SubscriptionCallbackUnion
 from rclpy.subscription_content_filter_options import ContentFilterOptions
 from rclpy.time_source import TimeSource
-from rclpy.timer import Rate
+from rclpy.timer import BaseTimer, Rate
 from rclpy.timer import Timer
 from rclpy.timer import TimerCallbackUnion
 from rclpy.type_description_service import TypeDescriptionService
@@ -359,7 +359,7 @@ class BaseNode(ABC):
         :raises: InvalidParameterValueException if the registered callback rejects the parameter.
         """
         if value is None and descriptor is None:
-            # declare_parameters() raises an error if only a name is provided.
+            # Temporal patch so we get deprecation warning if only a name is provided.
             args: Union[Tuple[str], Tuple[str, ParameterInput, ParameterDescriptor]] = (name, )
         else:
             descriptor = ParameterDescriptor() if descriptor is None else descriptor
@@ -494,6 +494,8 @@ class BaseNode(ABC):
                                  'being included in self._parameter_overrides, and ',
                                  'ignore_override=False')
 
+            from typing import cast
+            value = cast(AllowableParameterValue, value)
             parameter_list.append(Parameter(name, value=value))
             descriptors.update({name: descriptor})
 
@@ -1752,46 +1754,6 @@ class BaseNode(ABC):
             return self._count_clients_or_servers(
                 service_name, self.handle.get_count_services)
 
-    def _count_action_clients_or_servers(
-        self,
-        action_name: str,
-        func: Callable[[str], int]
-    ) -> int:
-        fq_action_name = expand_topic_name(action_name, self.get_name(), self.get_namespace())
-        validate_full_topic_name(fq_action_name)
-        with self.handle:
-            return func(fq_action_name)
-
-    def count_action_clients(self, action_name: str) -> int:
-        """
-        Return the number of action clients on a given action.
-
-        `action_name` may be a relative, private, or fully qualified action name.
-        A relative or private action is expanded using this node's namespace and name.
-        The queried action name is not remapped.
-
-        :param action_name: the action_name on which to count the number of action clients.
-        :return: the number of action clients on the action.
-        """
-        with self.handle:
-            return self._count_action_clients_or_servers(
-                action_name, self.handle.get_count_action_clients)
-
-    def count_action_servers(self, action_name: str) -> int:
-        """
-        Return the number of action servers on a given action.
-
-        `action_name` may be a relative, private, or fully qualified action name.
-        A relative or private action is expanded using this node's namespace and name.
-        The queried action name is not remapped.
-
-        :param action_name: the action_name on which to count the number of action servers.
-        :return: the number of action servers on the action.
-        """
-        with self.handle:
-            return self._count_action_clients_or_servers(
-                action_name, self.handle.get_count_action_servers)
-
     def _get_info_by_topic(
         self,
         topic_name: str,
@@ -1961,70 +1923,11 @@ class BaseNode(ABC):
             no_mangle,
             _rclpy.rclpy_get_servers_info_by_service)
 
-    def _get_info_by_action(
-        self,
-        action_name: str,
-        func: Callable[['_rclpy.Node', str], list['_rclpy._ActionEndpointInfoDict']]
-    ) -> List[ActionEndpointInfo]:
-        with self.handle:
-            fq_action_name = expand_topic_name(
-                action_name, self.get_name(), self.get_namespace())
-            validate_full_topic_name(fq_action_name)
-            info_dicts = func(self.handle, fq_action_name)
-            infos = [ActionEndpointInfo(**x) for x in info_dicts]
-            return infos
-
-    def get_action_clients_info_by_action(
-        self,
-        action_name: str
-    ) -> List[ActionEndpointInfo]:
-        """
-        Return a list of action clients on a given action.
-
-        The returned parameter is a list of ActionEndpointInfo objects, where each aggregates
-        the endpoint information of all the underlying entities of one action client, i.e. the
-        clients of the goal, cancel, and result services and the subscriptions on the feedback
-        and status topics.
-
-        ``action_name`` may be a relative, private, or fully qualified action name.
-        A relative or private action will be expanded using this node's namespace and name.
-        The queried ``action_name`` is not remapped.
-
-        :param action_name: The action_name on which to find the action clients.
-        :return: A list of ActionEndpointInfo for all the action clients on this action.
-        """
-        return self._get_info_by_action(
-            action_name,
-            _rclpy.rclpy_get_action_clients_info_by_action)
-
-    def get_action_servers_info_by_action(
-        self,
-        action_name: str
-    ) -> List[ActionEndpointInfo]:
-        """
-        Return a list of action servers on a given action.
-
-        The returned parameter is a list of ActionEndpointInfo objects, where each aggregates
-        the endpoint information of all the underlying entities of one action server, i.e. the
-        servers of the goal, cancel, and result services and the publishers on the feedback
-        and status topics.
-
-        ``action_name`` may be a relative, private, or fully qualified action name.
-        A relative or private action will be expanded using this node's namespace and name.
-        The queried ``action_name`` is not remapped.
-
-        :param action_name: The action_name on which to find the action servers.
-        :return: A list of ActionEndpointInfo for all the action servers on this action.
-        """
-        return self._get_info_by_action(
-            action_name,
-            _rclpy.rclpy_get_action_servers_info_by_action)
-
     def _create_publisher_handle(
         self,
         msg_type: Type[MsgT],
         topic: str,
-        qos_profile: QoSProfile,
+        qos_profile: Union[QoSProfile, int],
         *,
         qos_overriding_options: Optional[QoSOverridingOptions] = None,
     ) -> '_rclpy.Publisher[MsgT]':
@@ -2349,25 +2252,22 @@ class Node(BaseNode):
         :param callback_group: The callback group for the publisher's event handlers.
             If ``None``, then the default callback group for the node is used.
         :param event_callbacks: User-defined callbacks for middleware events.
-        :param qos_overriding_options: Options to customize QoS parameter overrides.
-        :param publisher_class: The class used to construct the publisher. It must be
-            :class:`.Publisher` or a subclass of it.
         :return: The new publisher.
         """
-        qos_profile_validated = self._validate_qos_or_depth_parameter(qos_profile)
+        qos_profile = self._validate_qos_or_depth_parameter(qos_profile)
 
         callback_group = callback_group or self.default_callback_group
 
         publisher_object = self._create_publisher_handle(
             msg_type,
             topic,
-            qos_profile_validated,
+            qos_profile,
             qos_overriding_options=qos_overriding_options
         )
 
         try:
             publisher = publisher_class(
-                publisher_object, msg_type, topic, qos_profile_validated,
+                publisher_object, msg_type, topic, qos_profile,
                 on_destroy=self._on_destroy_publisher,
                 event_callbacks=event_callbacks or PublisherEventCallbacks(),
                 callback_group=callback_group)
@@ -2395,8 +2295,7 @@ class Node(BaseNode):
         qos_overriding_options: Optional[QoSOverridingOptions] = None,
         raw: Literal[True],
         content_filter_options: Optional[ContentFilterOptions] = None,
-        acceptable_buffer_backends: Optional[str] = None,
-        subscription_class: Type[Subscription[MsgT]] = Subscription
+        acceptable_buffer_backends: Optional[str] = None
     ) -> Subscription[MsgT]: ...
 
     @overload
@@ -2411,8 +2310,7 @@ class Node(BaseNode):
         event_callbacks: Optional[SubscriptionEventCallbacks] = None,
         qos_overriding_options: Optional[QoSOverridingOptions] = None,
         raw: Literal[False],
-        content_filter_options: Optional[ContentFilterOptions] = None,
-        subscription_class: Type[Subscription[MsgT]] = Subscription
+        content_filter_options: Optional[ContentFilterOptions] = None
     ) -> Subscription[MsgT]: ...
 
     @overload
@@ -2428,8 +2326,7 @@ class Node(BaseNode):
         qos_overriding_options: Optional[QoSOverridingOptions] = None,
         raw: bool = False,
         content_filter_options: Optional[ContentFilterOptions] = None,
-        acceptable_buffer_backends: Optional[str] = None,
-        subscription_class: Type[Subscription[MsgT]] = Subscription
+        acceptable_buffer_backends: Optional[str] = None
     ) -> Subscription[MsgT]: ...
 
     def create_subscription(
@@ -2444,8 +2341,7 @@ class Node(BaseNode):
         qos_overriding_options: Optional[QoSOverridingOptions] = None,
         raw: bool = False,
         content_filter_options: Optional[ContentFilterOptions] = None,
-        acceptable_buffer_backends: Optional[str] = None,
-        subscription_class: Type[Subscription[MsgT]] = Subscription
+        acceptable_buffer_backends: Optional[str] = None
     ) -> Subscription[MsgT]:
         """
         Create a new subscription.
@@ -2468,9 +2364,6 @@ class Node(BaseNode):
             names. ``None``, empty, or ``"cpu"`` all mean CPU-only (default for backward
             compatibility). ``"any"`` means all installed backends are acceptable.
             CPU is always implicitly acceptable.
-        :param subscription_class: The class used to construct the subscription. It must be
-            :class:`.Subscription` or a subclass of it.
-        :return: The new subscription.
         """
         qos_profile = self._validate_qos_or_depth_parameter(qos_profile)
 
@@ -2486,7 +2379,7 @@ class Node(BaseNode):
         )
 
         try:
-            subscription = subscription_class(
+            subscription = Subscription(
                 subscription_object, msg_type,
                 topic, callback, qos_profile, raw,
                 on_destroy=self._on_destroy_subscription,
@@ -2510,8 +2403,7 @@ class Node(BaseNode):
         srv_name: str,
         *,
         qos_profile: QoSProfile = qos_profile_services_default,
-        callback_group: Optional[CallbackGroup] = None,
-        client_class: Type[Client[SrvRequestT, SrvResponseT]] = Client
+        callback_group: Optional[CallbackGroup] = None
     ) -> Client[SrvRequestT, SrvResponseT]:
         """
         Create a new service client.
@@ -2521,9 +2413,6 @@ class Node(BaseNode):
         :param qos_profile: The quality of service profile to apply the service client.
         :param callback_group: The callback group for the service client. If ``None``, then the
             default callback group for the node is used.
-        :param client_class: The class used to construct the client. It must be
-            :class:`.Client` or a subclass of it.
-        :return: The new client.
         """
         if callback_group is None:
             callback_group = self.default_callback_group
@@ -2534,7 +2423,7 @@ class Node(BaseNode):
             qos_profile=qos_profile
         )
 
-        client = client_class(
+        client = Client(
             self.context,
             client_impl, srv_type, srv_name, qos_profile,
             on_destroy=self._on_destroy_client,
@@ -2551,8 +2440,7 @@ class Node(BaseNode):
         callback: ServiceCallbackUnion[SrvRequestT, SrvResponseT],
         *,
         qos_profile: QoSProfile = qos_profile_services_default,
-        callback_group: Optional[CallbackGroup] = None,
-        service_class: Type[Service[SrvRequestT, SrvResponseT]] = Service
+        callback_group: Optional[CallbackGroup] = None
     ) -> Service[SrvRequestT, SrvResponseT]:
         """
         Create a new service server.
@@ -2564,9 +2452,6 @@ class Node(BaseNode):
         :param qos_profile: The quality of service profile to apply the service server.
         :param callback_group: The callback group for the service server. If ``None``, then the
             default callback group for the node is used.
-        :param service_class: The class used to construct the service. It must be
-            :class:`.Service` or a subclass of it.
-        :return: The new service.
         """
         service_impl = self._create_service_handle(
             srv_type,
@@ -2580,8 +2465,7 @@ class Node(BaseNode):
             srv_name,
             callback,
             qos_profile,
-            callback_group,
-            service_class=service_class,
+            callback_group
             )
 
     def _create_service(
@@ -2592,11 +2476,10 @@ class Node(BaseNode):
         callback: ServiceCallbackUnion[SrvRequestT, SrvResponseT],
         qos_profile: QoSProfile,
         callback_group: Optional[CallbackGroup] = None,
-        service_class: Type[Service[SrvRequestT, SrvResponseT]] = Service,
     ) -> Service[SrvRequestT, SrvResponseT]:
         if callback_group is None:
             callback_group = self.default_callback_group
-        service = service_class(
+        service = Service(
             service_impl,
             srv_type, srv_name, callback, qos_profile,
             on_destroy=self._on_destroy_service,
@@ -2609,12 +2492,10 @@ class Node(BaseNode):
     def create_timer(
         self,
         timer_period_sec: float,
-        callback: TimerCallbackUnion | None,
+        callback: Optional[TimerCallbackUnion],
         callback_group: Optional[CallbackGroup] = None,
         clock: Optional[Clock] = None,
         autostart: bool = True,
-        *,
-        timer_class: Type[Timer] = Timer,
     ) -> Timer:
         """
         Create a new timer.
@@ -2631,16 +2512,13 @@ class Node(BaseNode):
         :param clock: The clock which the timer gets time from.
         :param autostart: Whether to automatically start the timer after creation; defaults to
             ``True``.
-        :param timer_class: The class used to construct the timer. It must be
-            :class:`.Timer` or a subclass of it.
-        :return: The new timer.
         """
         timer_period_nsec = int(float(timer_period_sec) * S_TO_NS)
         if callback_group is None:
             callback_group = self.default_callback_group
         if clock is None:
             clock = self._clock
-        timer = timer_class(
+        timer = Timer(
             callback, timer_period_nsec, clock,
             callback_group=callback_group,
             on_destroy=self._on_destroy_timer,
@@ -2656,27 +2534,17 @@ class Node(BaseNode):
     def create_guard_condition(
         self,
         callback: GuardConditionCallbackType,
-        callback_group: Optional[CallbackGroup] = None,
-        *,
-        guard_condition_class: Type[GuardCondition] = GuardCondition
+        callback_group: Optional[CallbackGroup] = None
     ) -> GuardCondition:
         """
         Create a new guard condition.
 
         .. warning:: Users should call :meth:`.Node.destroy_guard_condition` to destroy
            the GuardCondition object.
-
-        :param callback: A user-defined callback function that is called when the guard
-            condition is triggered.
-        :param callback_group: The callback group for the guard condition. If ``None``, then the
-            default callback group for the node is used.
-        :param guard_condition_class: The class used to construct the guard condition. It must
-            be :class:`.GuardCondition` or a subclass of it.
-        :return: The new guard condition.
         """
         if callback_group is None:
             callback_group = self.default_callback_group
-        guard = guard_condition_class(callback, callback_group, context=self.context)
+        guard = GuardCondition(callback, callback_group, context=self.context)
 
         callback_group.add_entity(guard)
         self._guards.append(guard)
@@ -2707,7 +2575,7 @@ class Node(BaseNode):
         timer = self.create_timer(period, callback, group, clock)
         return Rate(timer, context=self.context)
 
-    def _on_destroy_publisher(self, publisher: Publisher[Any]) -> None:
+    def _on_destroy_publisher(self, publisher: Publisher) -> None:
         self._publishers.remove(publisher)
         for event_handler in publisher.event_handlers:
             self.__waitables.remove(event_handler)
@@ -2719,15 +2587,15 @@ class Node(BaseNode):
             self.__waitables.remove(event_handler)
         self._wake_executor()
 
-    def _on_destroy_client(self, client: Client[Any, Any]) -> None:
+    def _on_destroy_client(self, client: BaseClient[Any, Any]) -> None:
         self._clients.remove(client)
         self._wake_executor()
 
-    def _on_destroy_service(self, service: Service[Any, Any]) -> None:
+    def _on_destroy_service(self, service: BaseService[Any, Any]) -> None:
         self._services.remove(service)
         self._wake_executor()
 
-    def _on_destroy_timer(self, timer: Timer) -> None:
+    def _on_destroy_timer(self, timer: BaseTimer) -> None:
         self._timers.remove(timer)
         self._wake_executor()
 
